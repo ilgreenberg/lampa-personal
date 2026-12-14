@@ -1,4 +1,4 @@
-/* Время чудес · Lampa 1.0.0 · standalone ES5 */
+/* Время чудес · Lampa 1.1.0 · standalone ES5 */
 (function (window) {
     'use strict';
 
@@ -10,7 +10,9 @@
         {name: 'Рождественские истории', keywords: '207317|33965', genres: '35|10749|10751|16|14', query: 'Рождество'},
         {name: 'В канун Нового года', keywords: '613', genres: '35|10749|10751|16|14', query: 'Новый год'},
         {name: 'Сказки для всей семьи', keywords: '207317|33965', genres: '16|10751', query: 'Санта'},
-        {name: 'Вечер для двоих', keywords: '207317|33965|613', genres: '10749', query: 'Рождественская любовь'}
+        {name: 'Вечер для двоих', keywords: '207317|33965|613', genres: '10749', query: 'Рождественская любовь'},
+        {name: 'Новинки 2025–2026', keywords: '207317|33965|613', genres: '35|10749|10751|16|14', query: 'Рождество', recent: true},
+        {name: 'Советский и российский Новый год', keywords: '207317|33965|613', query: 'Новый год', domestic: true}
     ];
 
     function words(s) {
@@ -90,21 +92,32 @@
                 var items = data.results.filter(function (m) {
                     return m && m.id && m.title && !m.adult && !m.original_name &&
                         m.release_date && m.release_date <= today &&
-                        m.original_language !== 'ru' &&
+                        (theme.domestic ? m.original_language === 'ru' &&
+                            (!m.origin_country || !m.origin_country.length || m.origin_country.some(function (c) { return c === 'RU' || c === 'SU'; })) :
+                            m.original_language !== 'ru') &&
+                        (!theme.recent || (m.release_date >= '2025-01-01' && m.release_date <= '2026-12-31')) &&
                         !(m.genre_ids || []).some(function (id) { return id === 27 || id === 99; });
                 }).map(function (m) {
-                    return {movie: m, source: source, proof: null};
+                    return {movie: m, source: source, proof: null, domestic: !!theme.domestic};
                 });
                 next({items: items, more: page < (data.total_pages || 1), source: source});
             }, 12000);
         }
 
+        var filter = {'vote_count.gte': theme.domestic || theme.recent ? 1 : 25, 'without_genres': '27,99', include_adult: false};
+        if (theme.recent) {
+            filter['primary_release_date.gte'] = '2025-01-01';
+            filter['primary_release_date.lte'] = '2026-12-31';
+        }
+        if (theme.domestic) {
+            filter.with_original_language = 'ru';
+        }
         list('tmdb', {
             url: 'discover/movie', page: page, langs: 'ru-RU', genres: theme.genres,
             keywords: theme.keywords, sort_by: 'popularity.desc',
-            filter: {'vote_count.gte': 25, 'without_genres': '27,99', include_adult: false}
+            filter: filter
         }, function (result) {
-            if (result) return done(result);
+            if (result && (result.items.length || !theme.domestic || page > 1)) return done(result);
             list('cub', {url: 'search/movie', page: page, query: encodeURIComponent(theme.query)}, done);
         });
     }
@@ -134,26 +147,67 @@
         return setting !== false && setting !== 'false' && setting !== 0 && setting !== '0';
     }
 
-    // Один объект на открытую активность. Не вызываем Parser.clear(), он общий для всей Lampa.
-    function Catalogue(update) {
-        var self = this;
-        var generation = 0, active = false, timer;
-        var seen, queues, pages, pending, running, failures, remaining;
+    // Кэшируем только итог проверки, без ссылок на раздачи и настроек подключения.
+    function Checks() {
+        var key = KEY + '_checks_v1', items = {}, dirty = false;
+        try { items = JSON.parse(window.localStorage.getItem(key)) || {}; } catch (e) {}
+        if (typeof items !== 'object' || Array.isArray(items)) items = {};
+        function id(entry) {
+            return 'm' + entry.movie.id + '_' + entry.movie.release_date.slice(0, 4);
+        }
+        this.read = function (entry) {
+            var hit = items[id(entry)];
+            if (!hit || !(hit.until > Date.now())) return false;
+            entry.proof = hit.proof || null;
+            return true;
+        };
+        this.put = function (entry) {
+            items[id(entry)] = {proof: entry.proof, until: Date.now() + (entry.proof ? 24 : 6) * 3600000};
+            dirty = true;
+        };
+        this.flush = function () {
+            if (!dirty) return;
+            var keys = Object.keys(items).filter(function (k) { return items[k] && items[k].until > Date.now(); });
+            keys.sort(function (a, b) { return items[b].until - items[a].until; });
+            var keep = {};
+            keys.slice(0, 400).forEach(function (k) { keep[k] = items[k]; });
+            items = keep;
+            try { window.localStorage.setItem(key, JSON.stringify(items)); } catch (e) {}
+            dirty = false;
+        };
+        this.clear = function () { items = {}; dirty = true; this.flush(); };
+    }
 
-        this.reset = function () {
+    function daily(entries, date) {
+        var day = Math.floor(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86400000);
+        return entries.length ? entries[day % entries.length] : null;
+    }
+
+    // Две очереди делят лимит в два одновременных запроса. Продолжение ряда
+    // приоритетнее фоновой проверки. Пауза не отменяет общие запросы Lampa.
+    function Catalogue(update) {
+        var self = this, cache = new Checks();
+        var generation = 0, active = false, timer, ahead;
+        var seen, queues, pages, pending, running, failures, wanted, prefetch, batch;
+
+        this.reset = function (clear) {
             generation++;
             clearTimeout(timer);
+            clearTimeout(ahead);
+            if (clear) cache.clear();
             self.entries = [];
             self.enabled = parserEnabled();
-            self.checked = self.errors = self.failedLists = 0;
+            self.checked = self.errors = self.failedLists = self.foreign = 0;
             self.fallback = self.halted = false;
             seen = {};
             queues = themes.map(function () { return []; });
             pages = themes.map(function () { return 1; });
             pending = [];
             running = failures = 0;
+            wanted = null;
+            prefetch = true;
             self.loading = false;
-            self.more();
+            self.more(-1, true);
         };
 
         function schedule() {
@@ -162,10 +216,28 @@
         }
 
         function pump() {
-            if (!active || !self.enabled || self.halted) return;
-            while (running < 2 && pending.length && !self.halted) {
-                running++;
-                verify(pending.shift(), generation);
+            if (!active) return;
+            if (self.loading) return loadPages();
+            if (wanted !== null && pending.length <= BATCH) {
+                if (running) return;
+                var row = wanted;
+                wanted = null;
+                return self.more(row);
+            }
+            if (self.enabled && !self.halted) {
+                while (running < 2 && pending.length && !self.halted && active) {
+                    running++;
+                    verify(pending.shift(), generation);
+                }
+            }
+            if (!running && !pending.length) {
+                cache.flush();
+                if (prefetch && !self.halted && self.hasMore()) {
+                    clearTimeout(ahead);
+                    ahead = setTimeout(function () {
+                        if (active && prefetch && !self.busy()) self.more();
+                    }, 1600);
+                }
             }
         }
 
@@ -174,11 +246,18 @@
                 if (stamp !== generation) return;
                 running--;
                 self.checked++;
-                if (ok) failures = 0;
-                else {
+                if (ok) {
+                    failures = 0;
+                    cache.put(entry);
+                    if (self.checked % 6 === 0 || !pending.length || !active) cache.flush();
+                } else {
                     self.errors++;
                     entry.error = true;
-                    if (++failures >= 3) self.halted = true;
+                    if (++failures >= 3) {
+                        self.halted = true;
+                        pending = [];
+                        cache.flush();
+                    }
                 }
                 if (active) update(entry);
                 schedule();
@@ -186,11 +265,12 @@
         }
 
         function fill() {
-            // Смешиваем темы, чтобы первый пакет содержал и Новый год, и Рождество.
-            var available = true;
+            var remaining = batch.row < 0 ? BATCH : 8;
+            var fresh = [], available = true;
             while (remaining && available) {
                 available = false;
-                queues.forEach(function (queue, i) {
+                batch.rows.forEach(function (i) {
+                    var queue = queues[i];
                     while (queue.length && remaining) {
                         var entry = queue.shift();
                         var id = 'm' + entry.movie.id;
@@ -198,52 +278,94 @@
                         seen[id] = true;
                         entry.row = i;
                         self.entries.push(entry);
-                        if (self.enabled) pending.push(entry);
+                        if (!entry.domestic) {
+                            self.foreign++;
+                            if (self.enabled && !self.halted) {
+                                if (cache.read(entry)) self.checked++;
+                                else fresh.push(entry);
+                            }
+                        }
                         remaining--;
                         available = true;
                         break;
                     }
                 });
             }
+            pending = fresh.concat(pending);
             self.loading = false;
             if (active) update();
             schedule();
         }
 
-        this.more = function () {
-            if (self.loading) return;
-            remaining = BATCH;
-            var fetch = [];
-            pages.forEach(function (page, i) {
-                if (page && queues[i].length < BATCH / themes.length) fetch.push(i);
+        function loadPages() {
+            if (!batch.fetch.length && !batch.running) return fill();
+            while (active && batch.fetch.length && batch.running < 2) {
+                batch.running++;
+                fetchPage(batch.fetch.shift(), generation);
+            }
+        }
+
+        function fetchPage(i, stamp) {
+            discover(themes[i], pages[i], function (result) {
+                if (stamp !== generation) return;
+                if (result) {
+                    queues[i] = queues[i].concat(result.items);
+                    pages[i] = result.more ? pages[i] + 1 : 0;
+                    if (result.source === 'cub') self.fallback = true;
+                } else {
+                    self.failedLists++;
+                    pages[i] = 0;
+                }
+                batch.running--;
+                if (active) loadPages();
             });
-            var waiting = fetch.length, stamp = generation;
-            if (!waiting) return fill();
+        }
+
+        this.more = function (row, initial) {
+            if (self.loading) return;
+            if (typeof row !== 'number') row = -1;
+            clearTimeout(ahead);
+            if (!initial) prefetch = false;
+            if (running || pending.length > BATCH) {
+                wanted = row;
+                return;
+            }
+            // Выделяем новинки до общего ряда, чтобы не терять их из-за дублей.
+            var rows = row >= 0 ? [row] : [4, 0, 1, 2, 3, 5];
+            batch = {row: row, rows: rows, running: 0, fetch: rows.filter(function (i) {
+                while (queues[i].length && seen['m' + queues[i][0].movie.id]) queues[i].shift();
+                return pages[i] && queues[i].length < (row >= 0 ? 8 : BATCH / themes.length);
+            })};
             self.loading = true;
             if (active) update();
-            fetch.forEach(function (i) {
-                discover(themes[i], pages[i], function (result) {
-                    if (stamp !== generation) return;
-                    if (result) {
-                        queues[i] = queues[i].concat(result.items);
-                        pages[i] = result.more ? pages[i] + 1 : 0;
-                        if (result.source === 'cub') self.fallback = true;
-                    } else {
-                        self.failedLists++;
-                        pages[i] = 0;
-                    }
-                    if (!--waiting) fill();
-                });
+            loadPages();
+        };
+        this.hasMore = function (row) {
+            return pages.some(function (page, i) {
+                return (row === undefined || row === i) && (page || queues[i].some(function (e) {
+                    return !seen['m' + e.movie.id];
+                }));
             });
         };
-        this.hasMore = function () {
-            return pages.some(function (page, i) { return page || queues[i].length; });
+        this.nearEnd = function (row) {
+            if (!active || !self.hasMore(row) || wanted === row || (self.loading && batch.row === row)) return;
+            if (self.loading) wanted = row;
+            else self.more(row);
         };
         this.busy = function () {
-            return self.loading || (running || (pending.length && !self.halted)) > 0;
+            return !!(self.loading || running || pending.length || wanted !== null);
         };
-        this.resume = function () { active = true; pump(); };
-        this.pause = function () { active = false; clearTimeout(timer); };
+        this.resume = function () {
+            active = true;
+            if (self.loading) loadPages();
+            if (!self.loading) pump();
+        };
+        this.pause = function () {
+            active = false;
+            clearTimeout(timer);
+            clearTimeout(ahead);
+            cache.flush();
+        };
         this.destroy = function () { self.pause(); generation++; };
     }
 
@@ -331,15 +453,31 @@
         var frame = node(hero, 'frame');
         node(hero, 'shade');
         var copy = node(hero, 'copy');
-        node(copy, 'brand').innerHTML = icon + 'Время чудес';
+        var brand = node(copy, 'brand');
         var title = node(copy, 'title'), meta = node(copy, 'meta'), desc = node(copy, 'desc');
         var bar = node(root, 'bar'), status, empty;
         var list = node(root, 'list');
         var buttons = [], rows = [], visible = [];
-        var selected, featured, active = false, strict = true, autoFocus = true;
+        var selected, featured, active = false, strict = true, browsing = false;
+        var russianButton, allButton, dailyButton;
         var C = L.Controller, catalogue = new Catalogue(update);
 
+        function showDaily() {
+            browsing = false;
+            var pool = catalogue.entries.slice(0, BATCH).filter(function (e) {
+                return !strict || e.proof || e.domestic;
+            });
+            feature(daily(pool, new Date()) || (visible.length ? visible[0].entry : null));
+        }
+
+        function openMovie(entry) {
+            var m = entry.movie;
+            L.Activity.push({component: 'full', method: 'movie', id: m.id, source: entry.source,
+                card: m, url: '', page: 1, title: m.title});
+        }
+
         function feature(entry) {
+            brand.innerHTML = icon + (entry && !browsing ? 'Фильм дня' : 'Время чудес');
             if (entry !== featured) {
                 frame.textContent = '';
                 if (entry) picture(frame, entry.movie.backdrop_path, 'w1280', 'hc-pic');
@@ -351,7 +489,7 @@
             title.className = 'hc-title' + (title.textContent.length > 27 ? ' long' : '');
             meta.textContent = m ? m.release_date.slice(0, 4) +
                 (m.vote_average > 0 ? '   ·   TMDB ' + Number(m.vote_average).toFixed(1) : '') + '   ·   ' +
-                (proof ? proof.label + (proof.tracker ? '   ·   ' + proof.tracker : '') :
+                (entry.domestic ? 'Оригинал RU' : proof ? proof.label + (proof.tracker ? '   ·   ' + proof.tracker : '') :
                     entry.error ? 'Ошибка проверки звука' : 'Дубляж не подтверждён') : 'Зимняя коллекция';
             desc.textContent = m ? m.overview || m.original_title || '' :
                 'Включайте гирлянды, заваривайте какао и выбирайте кино на вечер.';
@@ -370,9 +508,10 @@
                 strip.scrollLeft = el.offsetLeft + el.offsetWidth + margin - strip.clientWidth;
             }
             if (el.entry) {
+                browsing = true;
                 list.scrollTop = strip.parentNode.offsetTop;
                 feature(el.entry);
-            }
+            } else if (el === dailyButton && browsing) showDaily();
         }
 
         function focus(el) {
@@ -385,7 +524,6 @@
         function bind(el, action) {
             el.classList.add('selector');
             el.addEventListener('hover:enter', function () {
-                autoFocus = false;
                 selected = el;
                 action();
             });
@@ -394,7 +532,11 @@
                 reveal(el);
             });
             el.addEventListener('hover:hover', function () {
-                if (el.entry) feature(el.entry);
+                if (el.entry) {
+                    browsing = true;
+                    feature(el.entry);
+                    nearEnd(el);
+                }
             });
             return el;
         }
@@ -407,12 +549,20 @@
 
         function resetRows() {
             list.textContent = '';
+            browsing = false;
             visible = [];
             rows = themes.map(function (theme) {
                 var row = node(list, 'row');
                 row.style.display = 'none';
                 node(row, 'label', theme.name);
-                return {strip: node(row, 'strip'), cards: []};
+                var strip = node(row, 'strip');
+                var state = {strip: strip, cards: [], requested: 0};
+                strip.addEventListener('scroll', function () {
+                    if (strip.scrollLeft > 0 && strip.scrollLeft + strip.clientWidth >= strip.scrollWidth - strip.clientWidth * .2) {
+                        nearEnd(state.cards[state.cards.length - 1]);
+                    }
+                });
+                return state;
             });
             empty = node(list, 'empty');
             feature(null);
@@ -421,10 +571,7 @@
         function addCard(entry) {
             var row = rows[entry.row], m = entry.movie;
             row.strip.parentNode.style.display = '';
-            var el = bind(node(row.strip, 'card'), function () {
-                L.Activity.push({component: 'full', method: 'movie', id: m.id, source: entry.source,
-                    card: m, url: '', page: 1, title: m.title});
-            });
+            var el = bind(node(row.strip, 'card'), function () { openMovie(entry); });
             el.entry = entry;
             var cover = node(el, 'cover');
             cover.innerHTML = icon;
@@ -436,10 +583,11 @@
         }
 
         function display(entry) {
-            if (strict && !entry.proof) return;
+            if (strict && !entry.proof && !entry.domestic) return;
             if (!entry.card || !list.contains(entry.card)) addCard(entry);
-            if (entry.proof && !entry.card.querySelector('.hc-tag')) {
-                node(entry.card.firstChild, 'tag', entry.proof.label === 'Дубляж RU' ? 'RU DUB' : 'D · RU?');
+            if ((entry.domestic || entry.proof) && !entry.card.querySelector('.hc-tag')) {
+                node(entry.card.firstChild, 'tag', entry.domestic ? 'Оригинал RU' :
+                    entry.proof.label === 'Дубляж RU' ? 'RU DUB' : 'D · RU?');
             }
             if (featured === entry) feature(entry);
         }
@@ -452,12 +600,12 @@
             if (catalogue.loading) info = 'Ищем фильмы…';
             else if (!catalogue.enabled) info = 'Парсер выключен';
             else if (catalogue.halted) info = 'Парсер недоступен';
-            else if (catalogue.busy()) info = 'Проверено ' + catalogue.checked + ' из ' + total;
+            else if (catalogue.busy()) info = 'Проверено ' + catalogue.checked + ' из ' + catalogue.foreign;
             else if (catalogue.errors) info += '  ·  Ошибок ' + catalogue.errors;
             if (catalogue.fallback) info += '  ·  CUB';
             status.textContent = info;
-            buttons[0].classList.toggle('on', strict);
-            buttons[1].classList.toggle('on', !strict);
+            russianButton.classList.toggle('on', strict);
+            allButton.classList.toggle('on', !strict);
             empty.style.display = visible.length ? 'none' : '';
             if (!visible.length) {
                 if (catalogue.loading) empty.textContent = 'Собираем зимнюю коллекцию…';
@@ -468,27 +616,32 @@
                 else empty.textContent = (strict ? 'Раздач с меткой русского дубляжа пока нет.' : 'Подборка пуста.') +
                     (catalogue.hasMore() ? ' Нажмите «Ещё», чтобы продолжить поиск.' : '');
             }
-            if (!featured && visible.length) feature(visible[0].entry);
+            if (!browsing && visible.length && (!featured || !catalogue.busy())) {
+                showDaily();
+            }
             if (ownsControl() && (!entry || entry.card)) {
                 C.collectionSet(root);
-                if (autoFocus && visible.length) {
-                    selected = visible[0];
-                    autoFocus = false;
-                }
                 focus(selected);
             }
         }
 
         function mode(value) {
             strict = value;
-            selected = buttons[strict ? 0 : 1];
+            selected = strict ? russianButton : allButton;
             resetRows();
-            autoFocus = true;
             update();
         }
 
+        function nearEnd(el, retry) {
+            if (!el || !el.entry) return;
+            var index = el.entry.row, row = rows[index];
+            var length = row.cards.length;
+            if (row.cards.indexOf(el) < length - 3 || (row.requested === length && (!retry || catalogue.busy()))) return;
+            row.requested = length;
+            catalogue.nearEnd(index);
+        }
+
         function move(dx, dy) {
-            autoFocus = false;
             var lines = [buttons];
             rows.forEach(function (row) { if (row.cards.length) lines.push(row.cards); });
             var y = selected.entry ? lines.indexOf(rows[selected.entry.row].cards) : 0;
@@ -497,9 +650,10 @@
             if (y + dy < 0) return C.toggle('head');
             if (y + dy >= lines.length) return;
             if (dy && !y) x = 0;
-            if (dy && y === 1 && dy < 0) x = strict ? 0 : 1;
+            if (dy && y === 1 && dy < 0) x = strict ? 1 : 2;
             var next = lines[y + dy];
             focus(next[Math.min(x + dx, next.length - 1)]);
+            if (dx >= 0) nearEnd(selected, dx > 0 && x === next.length - 1);
         }
 
         var control = {
@@ -512,8 +666,14 @@
         };
 
         this.create = function () {
-            selected = button('Дубляж RU', function () { mode(true); });
-            button('Все фильмы', function () { mode(false); });
+            dailyButton = button('Фильм дня', function () {
+                if (browsing) showDaily();
+                if (featured) openMovie(featured);
+                else L.Noty.show('Пока нет фильмов для выбора');
+            });
+            selected = dailyButton;
+            russianButton = button('На русском', function () { mode(true); });
+            allButton = button('Все фильмы', function () { mode(false); });
             button('Наугад', function () {
                 if (!visible.length) return L.Noty.show('Пока нет фильмов для выбора');
                 var index = Math.floor(Math.random() * visible.length);
@@ -528,8 +688,7 @@
             button('Обновить', function () {
                 if (catalogue.busy()) return L.Noty.show('Поиск уже идёт');
                 resetRows();
-                autoFocus = true;
-                catalogue.reset();
+                catalogue.reset(true);
             });
             status = node(bar, 'status');
             resetRows();
